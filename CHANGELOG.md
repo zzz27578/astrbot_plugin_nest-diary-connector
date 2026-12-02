@@ -1,5 +1,25 @@
 # 更新日志
 
+## 0.7.0 - 2026-12-02
+
+### 工具按需惰性加载（隐藏式工具）
+
+- 新增 `LazyToolSessionManager`（`nest_diary_web/lazy_tool_manager.py`）与极简激活入口工具 `nest_activate_tools`：日常闲聊仅暴露轻量激活入口，按关键词命中、定时任务或模型显式调用按需激活对应模块（`diary`、`memos`、`media`、`impressions`、`nest_core`），并附带同轮回写与会话租约（轮数/秒数双维度自动收回），显著降低日常对话的 tool schema token 占用。
+- 新增 4 项插件配置：`lazy_tool_loading`（默认开启）、`lazy_activation_mode`（`hybrid` / `keyword_only` / `tool_only`，默认 `hybrid`）、`lazy_lease_turns`（默认 `6`）、`lazy_lease_seconds`（默认 `900`）；关闭开关可一键回退全量加载模式。
+- `on_llm_request` 运行规范注入改为按当前激活模块按需拼接；`nest_status` 输出同步展示当前工具加载模式与租约设置。
+
+### AstrBot 4.30.0 适配
+
+- `astrbot_version` 升级为 `>=4.30.0,<5`，同步完善 `metadata.yaml` 的仓库链接、`category: ai_context` 与 `links` 元数据。
+- 适配 AstrBot 4.30.0 新版定时唤醒 `AgentWakeupEvent(source="cron", source_id=job_id)`：在 `on_llm_request`、权限校验与工具入口按 `source_id` 从 `cron_manager` 解析真实任务 `payload` 并同步跟踪托管任务 ID，修复托管日记定时任务与用户自建定时任务在 4.30.0 下无法识别身份的问题。
+- 强化惰性工具管理器对 AstrBot 4.30.0 `ToolSet` 与 `FunctionTool.active` / 会话级工具过滤的隔离：仅快照并按需回写当前请求原本拥有且 `active=True` 的工具，避免跨会话泄漏被人设或插件过滤掉的工具。
+- 移除面向旧版 AstrBot 的 `quart` 与旧版 `register_web_api` 兼容兜底，统一使用 AstrBot 4.30.0 官方 `astrbot.api.web` 与 `astrbot.api.message_components` 接口。
+
+### 修复
+
+- 修复 `nest_diary_web/search/search_service.py` 中 `with sqlite3.connect(...) as conn:` 仅提交事务但未显式关闭连接句柄的问题（改为 `contextlib.closing` + 事务上下文管理），彻底消除 Windows 下清理或重建索引目录时的 `PermissionError: [WinError 32]`。
+- 修正 `nest_diary_web/version_service.py` 默认远程元数据地址与实际仓库名一致。
+
 ## 0.6.1 - 2026-10-22
 
 ### 同日续写

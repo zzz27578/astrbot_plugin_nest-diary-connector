@@ -149,6 +149,11 @@ class LiveRequestContext:
     allowed_tools: set[str]
     request_id: int
     updated_at: float
+    available_tools: set[str] = field(default_factory=set)
+
+
+def _is_tool_active(tool_obj: Any) -> bool:
+    return tool_obj is not None and bool(getattr(tool_obj, "active", True))
 
 
 @dataclass
@@ -288,18 +293,44 @@ class LazyToolSessionManager:
 
         with self._lock:
             self._prune_expired_locked(ts)
-            # Capture snapshots before pruning so gateway activation can re-add them same-turn.
-            if func_tool is not None and hasattr(func_tool, "get_tool"):
-                for tool_name in TOOL_TO_MODULE:
-                    tool_obj = func_tool.get_tool(tool_name)
-                    if tool_obj is not None:
-                        self._snapshots[tool_name] = tool_obj
-
             mod_map = self._leases.get(session_key, {})
             leased_before = {m for m in mod_map if m in eligible_modules}
             is_new_request = (req_id == 0) or (self._last_turn_request_ids.get(session_key) != req_id)
             if is_new_request and req_id != 0:
                 self._last_turn_request_ids[session_key] = req_id
+
+            # Capture active tool snapshots before pruning so gateway activation can re-add them same-turn.
+            # Track which heavy tools were actually present and active on this request so persona/session
+            # filtering in AstrBot 4.30 is never bypassed by snapshots captured from another session.
+            prev_live = self._live_requests.get(session_key)
+            request_available: set[str] | None = None
+            if func_tool is not None and hasattr(func_tool, "get_tool"):
+                present_active: set[str] = set()
+                for tool_name in TOOL_TO_MODULE:
+                    tool_obj = func_tool.get_tool(tool_name)
+                    if _is_tool_active(tool_obj):
+                        self._snapshots[tool_name] = tool_obj
+                        present_active.add(tool_name)
+                if not is_new_request and prev_live is not None and prev_live.request_id == req_id and prev_live.available_tools:
+                    request_available = set(prev_live.available_tools) | present_active
+                else:
+                    request_available = present_active
+
+            effective_allowed_tools = (
+                set(allowed_tools) & request_available
+                if request_available is not None
+                else set(allowed_tools)
+            )
+            effective_eligible_modules = (
+                {
+                    mod
+                    for mod in eligible_modules
+                    if any(t in effective_allowed_tools for t in MODULE_TOOLS.get(mod, ()))
+                }
+                if request_available is not None
+                else set(eligible_modules)
+            )
+            leased_before &= effective_eligible_modules
 
             if is_new_request and mod_map:
                 for mod in list(mod_map.keys()):
@@ -311,10 +342,10 @@ class LazyToolSessionManager:
 
             matched = set()
             if mode != "tool_only":
-                matched = self.match_modules_for_text(prompt_text) & eligible_modules
+                matched = self.match_modules_for_text(prompt_text) & effective_eligible_modules
 
-            forced = (forced_modules or set()) & eligible_modules
-            active_modules = (leased_before | matched | forced) & eligible_modules
+            forced = (forced_modules or set()) & effective_eligible_modules
+            active_modules = (leased_before | matched | forced) & effective_eligible_modules
 
             # Grant or refresh lease for keyword-matched / forced modules so follow-up turns stay warm.
             to_refresh = matched | forced
@@ -336,9 +367,10 @@ class LazyToolSessionManager:
 
             self._live_requests[session_key] = LiveRequestContext(
                 func_tool=func_tool,
-                allowed_tools=set(allowed_tools),
+                allowed_tools=effective_allowed_tools,
                 request_id=req_id,
                 updated_at=ts,
+                available_tools=set(request_available) if request_available is not None else set(),
             )
 
         kept_tools: list[str] = []
@@ -346,10 +378,11 @@ class LazyToolSessionManager:
 
         if func_tool is not None and hasattr(func_tool, "get_tool") and hasattr(func_tool, "remove_tool"):
             for tool_name, module_name in TOOL_TO_MODULE.items():
-                present = func_tool.get_tool(tool_name) is not None
-                should_keep = (module_name in active_modules) and (tool_name in allowed_tools)
+                tool_obj = func_tool.get_tool(tool_name)
+                present = tool_obj is not None
+                should_keep = (module_name in active_modules) and (tool_name in effective_allowed_tools)
                 if should_keep:
-                    if present:
+                    if _is_tool_active(tool_obj):
                         kept_tools.append(tool_name)
                     elif tool_name in self._snapshots and hasattr(func_tool, "add_tool"):
                         func_tool.add_tool(self._snapshots[tool_name])
@@ -359,12 +392,12 @@ class LazyToolSessionManager:
                         func_tool.remove_tool(tool_name)
                         removed_tools.append(tool_name)
 
-            has_inactive_eligible = bool(eligible_modules - active_modules)
+            has_inactive_eligible = bool(effective_eligible_modules - active_modules)
             keep_gateway = (mode != "keyword_only") and has_inactive_eligible
             if not keep_gateway and func_tool.get_tool(GATEWAY_TOOL_NAME) is not None:
                 func_tool.remove_tool(GATEWAY_TOOL_NAME)
         else:
-            keep_gateway = (mode != "keyword_only") and bool(eligible_modules - active_modules)
+            keep_gateway = (mode != "keyword_only") and bool(effective_eligible_modules - active_modules)
 
         return TurnResolution(
             active_modules=active_modules,
@@ -411,7 +444,7 @@ class LazyToolSessionManager:
             live = self._live_requests.get(session_key)
             func_tool = live.func_tool if live is not None else None
             effective_allowed = set(allowed_tools)
-            if live is not None and live.allowed_tools:
+            if live is not None:
                 effective_allowed &= live.allowed_tools
 
             if func_tool is not None and hasattr(func_tool, "add_tool") and hasattr(func_tool, "get_tool"):
@@ -420,9 +453,9 @@ class LazyToolSessionManager:
                         if tool_name not in effective_allowed:
                             continue
                         tool_obj = self._snapshots.get(tool_name)
-                        if tool_obj is None:
+                        if not _is_tool_active(tool_obj):
                             continue
-                        if func_tool.get_tool(tool_name) is None:
+                        if not _is_tool_active(func_tool.get_tool(tool_name)):
                             func_tool.add_tool(tool_obj)
                         reattached_tools.append(tool_name)
 

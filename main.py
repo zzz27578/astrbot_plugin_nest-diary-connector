@@ -54,7 +54,7 @@ from nest_diary_web.settings_service import SecuritySettingsStore, ServiceSettin
 
 
 PLUGIN_NAME = "astrbot_plugin_nest_diary_connector"
-PLUGIN_VERSION = "0.6.1"
+PLUGIN_VERSION = "0.7.0"
 DIARY_APPEND_POLICY = (
     "同一日记本、同一天再次写日记时默认续写，保留先前内容。写入前用 read_diary 读取该日期，"
     "只把尚未记录的新事件写入 body，mode 使用 append；不要重述已写内容。"
@@ -616,6 +616,7 @@ class NestDiaryConnectorPlugin(Star):
         self.webui_enabled = bool(self.config.get("enable_webui", True))
         self._future_task_sync_task = None
         self._future_task_sync_lock = None
+        self._managed_future_job_ids: set[str] = set()
         self._astrbot_loop = None
         self._web_server = None
         self._web_thread = None
@@ -657,13 +658,7 @@ class NestDiaryConnectorPlugin(Star):
         if not hasattr(self.context, "register_web_api"):
             return
 
-        try:
-            from astrbot.api.web import json_response as make_json_response
-        except Exception:
-            try:
-                from quart import jsonify as make_json_response
-            except Exception:
-                return
+        from astrbot.api.web import json_response as make_json_response
 
         async def nest_page_status():
             return make_json_response(
@@ -721,23 +716,15 @@ class NestDiaryConnectorPlugin(Star):
             (f"/{PLUGIN_NAME}/ui/media", nest_page_ui_media, ["GET"], "Nest embedded WebUI media download"),
         ]
         for route, handler, methods, description in routes:
-            try:
-                self.context.register_web_api(route, handler, methods, description)
-            except TypeError:
-                self.context.register_web_api(route, handler, methods)
+            self.context.register_web_api(route, handler, methods, description)
 
     async def _plugin_page_json_body(self) -> dict:
-        try:
-            from astrbot.api.web import request as plugin_request
+        from astrbot.api.web import request as plugin_request
 
+        try:
             payload = await plugin_request.json(default={})
         except Exception:
-            try:
-                from quart import request as plugin_request
-
-                payload = await plugin_request.get_json(silent=True)
-            except Exception:
-                payload = {}
+            payload = {}
         return payload if isinstance(payload, dict) else {}
 
     def _web_host(self) -> str:
@@ -867,10 +854,7 @@ class NestDiaryConnectorPlugin(Star):
         }
         if upload_kind not in upload_map:
             return {"ok": False, "status_code": 404, "detail": "Unknown upload target"}
-        try:
-            from astrbot.api.web import PluginUploadFile, request as plugin_request
-        except Exception:
-            return {"ok": False, "status_code": 501, "detail": "This AstrBot version does not support plugin page uploads"}
+        from astrbot.api.web import PluginUploadFile, request as plugin_request
 
         files = await plugin_request.files()
         upload = files.get("file")
@@ -906,15 +890,7 @@ class NestDiaryConnectorPlugin(Star):
         return {"ok": True, "data": data, **self._plugin_page_webui_meta()}
 
     async def _proxy_embedded_webui_download(self, kind: str):
-        try:
-            from astrbot.api.web import error_response, request as plugin_request, stream_response
-        except Exception:
-            try:
-                from quart import Response
-
-                return Response("Plugin page downloads require a newer AstrBot version", status=501)
-            except Exception:
-                return {"status": "error", "message": "Plugin page downloads are unavailable"}
+        from astrbot.api.web import error_response, request as plugin_request, stream_response
 
         if kind == "export":
             params = {
@@ -1013,6 +989,22 @@ class NestDiaryConnectorPlugin(Star):
         else:
             loop.call_soon_threadsafe(schedule)
 
+    def _managed_job_id_set(self) -> set[str]:
+        job_ids = getattr(self, "_managed_future_job_ids", None)
+        if not isinstance(job_ids, set):
+            job_ids = set()
+            self._managed_future_job_ids = job_ids
+        return job_ids
+
+    def _job_public_id(self, job) -> str:
+        return str(
+            getattr(job, "job_id", "")
+            or self._job_field(job, "job_id")
+            or getattr(job, "id", "")
+            or self._job_field(job, "id")
+            or ""
+        ).strip()
+
     async def _sync_future_tasks(self) -> None:
         cron_mgr = getattr(self.context, "cron_manager", None)
         if cron_mgr is None:
@@ -1025,9 +1017,13 @@ class NestDiaryConnectorPlugin(Star):
             try:
                 desired = self._desired_future_jobs()
                 existing = await self._managed_future_jobs(cron_mgr)
+                active_ids: set[str] = set()
                 for name, jobs in existing.items():
                     spec = desired.get(name)
                     if spec is not None and len(jobs) == 1 and not self._future_job_changed(jobs[0], spec):
+                        job_id = self._job_public_id(jobs[0])
+                        if job_id:
+                            active_ids.add(job_id)
                         continue
 
                     deleted_all = True
@@ -1035,11 +1031,20 @@ class NestDiaryConnectorPlugin(Star):
                         deleted_all = await self._delete_future_job(cron_mgr, job) and deleted_all
 
                     if spec is not None and deleted_all:
-                        await self._add_future_job(cron_mgr, spec)
+                        created = await self._add_future_job(cron_mgr, spec)
+                        job_id = self._job_public_id(created)
+                        if job_id:
+                            active_ids.add(job_id)
 
                 for name, spec in desired.items():
                     if name not in existing:
-                        await self._add_future_job(cron_mgr, spec)
+                        created = await self._add_future_job(cron_mgr, spec)
+                        job_id = self._job_public_id(created)
+                        if job_id:
+                            active_ids.add(job_id)
+
+                self._managed_job_id_set().clear()
+                self._managed_job_id_set().update(active_ids)
             except Exception as exc:
                 logger.warning(f"[小窝] 同步日记本未来任务失败：{_brief_error(exc)}")
 
@@ -1055,6 +1060,7 @@ class NestDiaryConnectorPlugin(Star):
                 for jobs in (await self._managed_future_jobs(cron_mgr)).values():
                     for job in jobs:
                         await self._delete_future_job(cron_mgr, job)
+                self._managed_job_id_set().clear()
 
         try:
             await asyncio.wait_for(remove_all(), timeout=5)
@@ -1144,7 +1150,7 @@ class NestDiaryConnectorPlugin(Star):
             DIARY_APPEND_POLICY,
             push_instruction,
         ]
-        # Cron runs never pass through on_llm_request hooks, so WebUI writing rules must ride inside the note.
+        # Keep WebUI writing rules inside the cron note so scheduled wakeups always have complete guidance.
         ui_settings = self._ui_settings()
         diary_prompt = str(getattr(ui_settings, "diary_write_prompt", "") or "").strip()
         if diary_prompt:
@@ -1220,19 +1226,13 @@ class NestDiaryConnectorPlugin(Star):
     async def _delete_future_job(self, cron_mgr, job) -> bool:
         # AstrBot deletes by the public job_id (normally a UUID), not the
         # database's auto-increment integer id and not the display name.
-        job_id = str(
-            getattr(job, "job_id", "")
-            or self._job_field(job, "job_id")
-            or getattr(job, "id", "")
-            or self._job_field(job, "id")
-            or ""
-        )
+        job_id = self._job_public_id(job)
         if not job_id:
             return False
         await self._maybe_await(cron_mgr.delete_job(job_id))
         return True
 
-    async def _add_future_job(self, cron_mgr, spec: dict) -> None:
+    async def _add_future_job(self, cron_mgr, spec: dict):
         kwargs = {
             "name": spec["name"],
             "cron_expression": spec["cron_expression"],
@@ -1242,7 +1242,7 @@ class NestDiaryConnectorPlugin(Star):
         }
         if spec.get("timezone"):
             kwargs["timezone"] = spec["timezone"]
-        await self._maybe_await(cron_mgr.add_active_job(**kwargs))
+        return await self._maybe_await(cron_mgr.add_active_job(**kwargs))
 
     def _job_field(self, job, key: str):
         if isinstance(job, dict):
@@ -1407,6 +1407,7 @@ class NestDiaryConnectorPlugin(Star):
             modules(string): 要激活的模块名，逗号分隔：diary、memos、media、impressions、nest_core，或 all。
             reason(string): 简短激活原因。
         """
+        await self._hydrate_cron_payload(event)
         eligible_modules, allowed_tools = self._eligible_lazy_modules_and_tools(event)
         requested, unknown = LazyToolSessionManager.parse_requested_modules(modules, eligible_modules)
         if not requested and unknown:
@@ -1467,6 +1468,7 @@ class NestDiaryConnectorPlugin(Star):
         Args:
             notebook_id(string): 要绑定到当前会话的日记本 ID。
         """
+        await self._hydrate_cron_payload(event)
         if not self._is_nest_admin(event):
             return "只有小窝管理员可以绑定日记本协议。"
         notebook_id = str(notebook_id or "").strip()
@@ -1648,6 +1650,7 @@ class NestDiaryConnectorPlugin(Star):
 
     @filter.on_llm_request()
     async def inject_nest_runtime_policy(self, event: AstrMessageEvent, request):
+        await self._hydrate_cron_payload(event)
         prompt = str(getattr(request, "prompt", "") or getattr(event, "message_str", "") or "")
         if not self._lazy_tool_loading_enabled():
             func_tool = getattr(request, "func_tool", None)
@@ -1717,20 +1720,77 @@ class NestDiaryConnectorPlugin(Star):
         return str(getattr(event, "unified_msg_origin", "") or "").strip()
 
     def _cron_payload(self, event) -> dict | None:
-        getter = getattr(self._unwrap_event(event), "get_extra", None)
-        if not callable(getter):
+        unwrapped = self._unwrap_event(event)
+        getter = getattr(unwrapped, "get_extra", None)
+        if callable(getter):
+            try:
+                payload = getter("cron_payload")
+                if isinstance(payload, dict):
+                    return payload
+            except Exception:
+                pass
+        cached = getattr(unwrapped, "_nest_hydrated_cron_payload", None)
+        return cached if isinstance(cached, dict) else None
+
+    async def _hydrate_cron_payload(self, event) -> dict | None:
+        """Resolve cron job payload for AstrBot 4.30 AgentWakeupEvent(source='cron', source_id=job_id)."""
+        existing = self._cron_payload(event)
+        if existing is not None:
+            return existing
+        unwrapped = self._unwrap_event(event)
+        if getattr(unwrapped, "source", None) != "cron":
             return None
+        source_id = str(getattr(unwrapped, "source_id", "") or "").strip()
+        if not source_id:
+            return None
+        cron_mgr = getattr(self.context, "cron_manager", None)
+        if cron_mgr is None:
+            return None
+        job = None
+        db = getattr(cron_mgr, "db", None)
+        if db is not None and hasattr(db, "get_cron_job"):
+            try:
+                job = await self._maybe_await(db.get_cron_job(source_id))
+            except Exception:
+                job = None
+        if job is None and hasattr(cron_mgr, "list_jobs"):
+            try:
+                jobs = await self._maybe_await(cron_mgr.list_jobs())
+                for candidate in jobs or []:
+                    if self._job_public_id(candidate) == source_id:
+                        job = candidate
+                        break
+            except Exception:
+                job = None
+        payload = getattr(job, "payload", None) or (self._job_field(job, "payload") if job is not None else None)
+        if not isinstance(payload, dict):
+            return None
+        payload_copy = dict(payload)
+        setter = getattr(unwrapped, "set_extra", None)
+        if callable(setter):
+            try:
+                setter("cron_payload", payload_copy)
+                return payload_copy
+            except Exception:
+                pass
         try:
-            payload = getter("cron_payload")
+            setattr(unwrapped, "_nest_hydrated_cron_payload", payload_copy)
         except Exception:
-            return None
-        return payload if isinstance(payload, dict) else None
+            pass
+        return payload_copy
 
     def _is_managed_cron_event(self, event) -> bool:
         # AstrBot's own future-task tool always records sender_id and cannot set managed_by,
         # so only jobs this plugin mounted from notebook settings skip the permission checks.
         payload = self._cron_payload(event)
-        return bool(payload) and payload.get("managed_by") == PLUGIN_NAME and not payload.get("sender_id")
+        if isinstance(payload, dict):
+            return payload.get("managed_by") == PLUGIN_NAME and not payload.get("sender_id")
+        unwrapped = self._unwrap_event(event)
+        if getattr(unwrapped, "source", None) == "cron":
+            source_id = str(getattr(unwrapped, "source_id", "") or "").strip()
+            if source_id and source_id in self._managed_job_id_set():
+                return True
+        return False
 
     def _unwrap_event(self, event):
         current = event
@@ -1806,6 +1866,7 @@ class NestDiaryConnectorPlugin(Star):
             return 5, 180
 
     async def _guard_permission(self, event, permission: str, action_name: str) -> str:
+        await self._hydrate_cron_payload(event)
         if self._is_managed_cron_event(event):
             return ""
         _notebook = await self._notebook_context_for_event(event)
@@ -2034,20 +2095,17 @@ class NestDiaryConnectorPlugin(Star):
             return ""
 
     def _image_component_for_payload(self, image_value: str, image_kind: str):
-        for module_name in ("astrbot.api.message_components", "astrbot.core.message.components"):
-            try:
-                module = __import__(module_name, fromlist=["Image"])
-                image = getattr(module, "Image", None)
-                if not image:
-                    continue
-                if image_kind == "url" and hasattr(image, "fromURL"):
-                    return image.fromURL(image_value)
-                if image_kind == "base64" and hasattr(image, "fromBase64"):
-                    return image.fromBase64(image_value.removeprefix("base64://"))
-                if image_kind == "file" and hasattr(image, "fromFileSystem"):
-                    return image.fromFileSystem(image_value)
-            except Exception:
-                continue
+        try:
+            from astrbot.api.message_components import Image
+
+            if image_kind == "url":
+                return Image.fromURL(image_value)
+            if image_kind == "base64":
+                return Image.fromBase64(image_value.removeprefix("base64://"))
+            if image_kind == "file":
+                return Image.fromFileSystem(image_value)
+        except Exception:
+            return None
         return None
 
     async def _send_text_to_origin(self, origin: str, text: str) -> None:

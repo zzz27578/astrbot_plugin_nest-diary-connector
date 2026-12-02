@@ -27,7 +27,7 @@ class VersionService:
         self,
         current_version: str,
         repo_root: Path,
-        latest_url: str = "https://raw.githubusercontent.com/zzz27578/astrbot-plugin-nest-diary-connector/master/metadata.yaml",
+        latest_url: str = "https://raw.githubusercontent.com/zzz27578/astrbot_plugin_nest-diary-connector/master/metadata.yaml",
         enable_self_update: bool = False,
     ):
         self.current_version = current_version

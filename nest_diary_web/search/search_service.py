@@ -1,5 +1,7 @@
 ﻿from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 import sqlite3
 from dataclasses import dataclass
 from re import split
@@ -23,10 +25,16 @@ class SearchService:
         self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
-        return sqlite3.connect(self.db_path)
+        return sqlite3.connect(self.db_path, timeout=30.0)
+
+    @contextmanager
+    def _session(self) -> Iterator[sqlite3.Connection]:
+        with closing(self._connect()) as conn:
+            with conn:
+                yield conn
 
     def _init_db(self) -> None:
-        with self._connect() as conn:
+        with self._session() as conn:
             columns = [row[1] for row in conn.execute("PRAGMA table_info(diary_meta)").fetchall()]
             if columns and "notebook_id" not in columns:
                 conn.execute("ALTER TABLE diary_meta RENAME TO diary_meta_legacy")
@@ -106,12 +114,12 @@ class SearchService:
                 self.capabilities = SearchCapabilities(fts5=False, backend="sqlite-like")
 
     def upsert_entry(self, entry: DiaryEntry) -> None:
-        with self._connect() as conn:
+        with self._session() as conn:
             self._upsert_entry(conn, entry)
 
     def sync_entries(self, entries: list[DiaryEntry]) -> int:
         keys = {(entry.notebook_id, entry.date) for entry in entries}
-        with self._connect() as conn:
+        with self._session() as conn:
             existing_keys = {(row[0], row[1]) for row in conn.execute("SELECT notebook_id, date FROM diary_meta").fetchall()}
             for entry in entries:
                 self._upsert_entry(conn, entry)
@@ -157,7 +165,7 @@ class SearchService:
             )
 
     def delete_entry(self, date: str, notebook_id: str = "default") -> None:
-        with self._connect() as conn:
+        with self._session() as conn:
             conn.execute("DELETE FROM diary_meta WHERE notebook_id = ? AND date = ?", (notebook_id, date))
             if self.capabilities.fts5:
                 conn.execute("DELETE FROM diary_fts WHERE notebook_id = ? AND date = ?", (notebook_id, date))
@@ -168,7 +176,7 @@ class SearchService:
             return []
         top_k = max(1, min(int(top_k), 20))
         snippet_chars = max(80, min(int(snippet_chars), 360))
-        with self._connect() as conn:
+        with self._session() as conn:
             rows = []
             if self.capabilities.fts5:
                 match_query = self._match_query(query)

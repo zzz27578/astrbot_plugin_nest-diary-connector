@@ -126,6 +126,40 @@ class CronIdentityTest(unittest.TestCase):
         plugin = make_plugin(admin_ids="10001")
         self.assertFalse(plugin._is_managed_cron_event(FakeEvent(cron_payload={"managed_by": PLUGIN_NAME, "sender_id": "20002"})))
 
+    def test_astrbot_430_agent_wakeup_cron_resolves_managed_and_user_jobs(self) -> None:
+        plugin = make_plugin(admin_ids="10001")
+        jobs_by_id = {
+            "managed-430": cron_job("managed-430", {"managed_by": PLUGIN_NAME, "session": GROUP}),
+            "member-430": cron_job("member-430", {"sender_id": "20002", "origin": "tool", "session": GROUP}),
+            "admin-430": cron_job("admin-430", {"sender_id": "10001", "origin": "tool", "session": GROUP}),
+        }
+
+        async def get_cron_job(job_id: str):
+            return jobs_by_id.get(job_id)
+
+        plugin.context = SimpleNamespace(
+            cron_manager=SimpleNamespace(db=SimpleNamespace(get_cron_job=get_cron_job))
+        )
+
+        def wakeup_event(source_id: str) -> FakeEvent:
+            ev = FakeEvent(sender="555", admin=False)
+            ev.source = "cron"
+            ev.source_id = source_id
+            ev.set_extra = lambda k, v: ev._extras.__setitem__(k, v)
+            return ev
+
+        managed_ev = wakeup_event("managed-430")
+        self.assertEqual(run(plugin._guard_permission(managed_ev, "diary_write", "写日记")), "")
+        self.assertTrue(plugin._is_managed_cron_event(managed_ev))
+
+        member_ev = wakeup_event("member-430")
+        self.assertIn("只有小窝管理员", run(plugin._guard_permission(member_ev, "memo_read", "查看备忘录")))
+        self.assertFalse(plugin._is_managed_cron_event(member_ev))
+
+        admin_ev = wakeup_event("admin-430")
+        self.assertEqual(run(plugin._guard_permission(admin_ev, "memo_read", "查看备忘录")), "")
+        self.assertFalse(plugin._is_managed_cron_event(admin_ev))
+
 
 class PrivateMemoTest(unittest.TestCase):
     def test_private_memo_needs_a_real_admin_even_without_nest_admins(self) -> None:

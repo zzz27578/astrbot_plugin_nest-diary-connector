@@ -222,6 +222,69 @@ class TestLazyToolManager(unittest.TestCase):
         self.assertNotIn("write_memo", req.func_tool.names())
         self.assertNotIn("delete_memo", req.func_tool.names())
 
+    def test_real_astrbot_toolset_respects_active_flag_and_session_filter(self) -> None:
+        from astrbot.core.agent.tool import FunctionTool, ToolSet
+        from astrbot.core.provider.entities import ProviderRequest
+
+        def make_tool(name: str, active: bool = True) -> FunctionTool:
+            return FunctionTool(
+                name=name,
+                description=f"tool {name}",
+                parameters={"type": "object", "properties": {}},
+                active=active,
+            )
+
+        mgr = LazyToolSessionManager()
+        # Session A has all tools active -> snapshots populated
+        req_a = ProviderRequest(
+            prompt="帮我写日记",
+            session_id="sess-a",
+            func_tool=ToolSet([make_tool(n) for n in self._all_tool_names()]),
+        )
+        mgr.prepare_turn(
+            "s-a",
+            req_a,
+            prompt_text=req_a.prompt or "",
+            eligible_modules=set(MODULE_TOOLS.keys()),
+            allowed_tools=set(ALL_HEAVY_TOOLS),
+            mode="hybrid",
+        )
+        self.assertIsNotNone(req_a.func_tool.get_tool("write_diary"))
+
+        # Session B has write_diary excluded by persona and read_diary marked active=False
+        b_tools = [
+            make_tool(GATEWAY_TOOL_NAME),
+            make_tool("read_diary", active=False),
+            make_tool("search_diary", active=True),
+        ]
+        req_b = ProviderRequest(
+            prompt="帮我查日记",
+            session_id="sess-b",
+            func_tool=ToolSet(b_tools),
+        )
+        mgr.prepare_turn(
+            "s-b",
+            req_b,
+            prompt_text=req_b.prompt or "",
+            eligible_modules=set(MODULE_TOOLS.keys()),
+            allowed_tools=set(ALL_HEAVY_TOOLS),
+            mode="hybrid",
+        )
+        self.assertIsNotNone(req_b.func_tool.get_tool("search_diary"))
+        # Excluded or inactive tools must never leak back from Session A's snapshots
+        self.assertIsNone(req_b.func_tool.get_tool("write_diary"))
+        self.assertIsNone(req_b.func_tool.get_tool("read_diary"))
+
+        out = mgr.activate_modules_in_turn(
+            "s-b",
+            modules=["diary"],
+            eligible_modules=set(MODULE_TOOLS.keys()),
+            allowed_tools=set(ALL_HEAVY_TOOLS),
+        )
+        self.assertEqual(out["reattached_tools"], ["search_diary"])
+        self.assertIsNone(req_b.func_tool.get_tool("write_diary"))
+        self.assertIsNone(req_b.func_tool.get_tool("read_diary"))
+
 
 class TestConnectorPluginLazyIntegration(unittest.IsolatedAsyncioTestCase):
     def _make_plugin(
@@ -317,6 +380,31 @@ class TestConnectorPluginLazyIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(GATEWAY_TOOL_NAME, req.func_tool.names())
         for name in ALL_HEAVY_TOOLS:
             self.assertIn(name, req.func_tool.names())
+
+    async def test_astrbot_430_cron_wakeup_hydrates_managed_job_payload(self) -> None:
+        plugin = self._make_plugin()
+        managed_job = SimpleNamespace(
+            job_id="cron-managed-430",
+            payload={"managed_by": PLUGIN_NAME, "note": "夜间整理"},
+        )
+
+        async def get_cron_job(job_id: str):
+            return managed_job if job_id == "cron-managed-430" else None
+
+        plugin.context = SimpleNamespace(
+            cron_manager=SimpleNamespace(db=SimpleNamespace(get_cron_job=get_cron_job))
+        )
+        req = _FakeRequest("执行定时任务", self._all_tool_names())
+        ev = _FakeEvent("执行定时任务", sender_id="555", is_admin=False)
+        ev.source = "cron"
+        ev.source_id = "cron-managed-430"
+        ev.set_extra = lambda k, v: ev._extras.__setitem__(k, v)
+
+        await plugin.inject_nest_runtime_policy(ev, req)
+        self.assertIn("write_diary", req.func_tool.names())
+        self.assertIn("write_memo", req.func_tool.names())
+        self.assertIn("write_impression", req.func_tool.names())
+        self.assertNotIn("attach_media", req.func_tool.names())
 
 
 if __name__ == "__main__":
