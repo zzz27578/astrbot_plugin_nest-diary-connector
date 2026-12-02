@@ -38,6 +38,13 @@ except Exception:
     ImageChops = None
 
 from nest_diary_web.diary.diary_service import DiaryService
+from nest_diary_web.lazy_tool_manager import (
+    GATEWAY_TOOL_NAME,
+    LazyToolSessionManager,
+    MODULE_LABELS,
+    MODULE_ORDER,
+    MODULE_TOOLS,
+)
 from nest_diary_web.media.media_service import MediaService
 from nest_diary_web.memory.impression_service import ImpressionService
 from nest_diary_web.memos.memo_service import MemoService
@@ -1287,6 +1294,167 @@ class NestDiaryConnectorPlugin(Star):
             return
         yield event.plain_result(message)
 
+    def _lazy_manager(self) -> LazyToolSessionManager:
+        mgr = getattr(self, "_lazy_tool_manager", None)
+        if mgr is None:
+            mgr = LazyToolSessionManager()
+            self._lazy_tool_manager = mgr
+        return mgr
+
+    def _lazy_tool_loading_enabled(self) -> bool:
+        val = getattr(self, "config", {}).get("lazy_tool_loading", True)
+        if isinstance(val, str):
+            return val.strip().lower() not in {"false", "0", "no", "off", ""}
+        return bool(val)
+
+    def _lazy_activation_mode(self) -> str:
+        mode = str(getattr(self, "config", {}).get("lazy_activation_mode", "hybrid") or "hybrid").strip().lower()
+        return mode if mode in {"hybrid", "keyword_only", "tool_only"} else "hybrid"
+
+    def _lazy_lease_turns(self) -> int:
+        raw = getattr(self, "config", {}).get("lazy_lease_turns", 6)
+        if raw is None or raw == "":
+            return 6
+        try:
+            return max(0, int(raw))
+        except Exception:
+            return 6
+
+    def _lazy_lease_seconds(self) -> int:
+        raw = getattr(self, "config", {}).get("lazy_lease_seconds", 900)
+        if raw is None or raw == "":
+            return 900
+        try:
+            return max(0, int(raw))
+        except Exception:
+            return 900
+
+    def _lazy_session_key(self, event, request=None) -> str:
+        origin = self._event_origin(event)
+        if origin:
+            return origin
+        if request is not None:
+            sid = str(getattr(request, "session_id", "") or "").strip()
+            if sid:
+                return sid
+        return "global"
+
+    def _eligible_lazy_modules_and_tools(self, event) -> tuple[set[str], set[str]]:
+        ui_settings = self._ui_settings()
+        is_cron = self._is_managed_cron_event(event)
+        has_admin_config = bool(self._configured_admin_ids())
+        is_admin = self._is_nest_admin(event)
+        non_admin_perms = self._non_admin_permissions()
+        unrestricted = is_cron or (not has_admin_config) or is_admin
+
+        allowed_tools: set[str] = set()
+        eligible_modules: set[str] = set()
+
+        if bool(getattr(ui_settings, "enable_diary_module", True)):
+            if unrestricted or "diary_write" in non_admin_perms:
+                allowed_tools.add("write_diary")
+            if unrestricted or "diary_read" in non_admin_perms:
+                allowed_tools.update({"read_diary", "push_diary"})
+            if unrestricted or "diary_search" in non_admin_perms:
+                allowed_tools.add("search_diary")
+            if allowed_tools & set(MODULE_TOOLS["diary"]):
+                eligible_modules.add("diary")
+
+        if bool(getattr(ui_settings, "enable_memos_module", True)):
+            if unrestricted or "memo_write" in non_admin_perms:
+                allowed_tools.add("write_memo")
+            if unrestricted or "memo_read" in non_admin_perms:
+                allowed_tools.update({"search_memos", "read_memo"})
+            if unrestricted or "memo_delete" in non_admin_perms:
+                allowed_tools.add("delete_memo")
+            if allowed_tools & set(MODULE_TOOLS["memos"]):
+                eligible_modules.add("memos")
+
+        if bool(getattr(ui_settings, "enable_media_module", True)):
+            if unrestricted or "media_write" in non_admin_perms:
+                allowed_tools.add("attach_media")
+            if unrestricted or "media_send" in non_admin_perms:
+                allowed_tools.add("send_media")
+            if allowed_tools & set(MODULE_TOOLS["media"]):
+                eligible_modules.add("media")
+
+        if bool(getattr(ui_settings, "enable_impressions_module", True)):
+            if unrestricted or "impression_read" in non_admin_perms:
+                allowed_tools.update({"list_impressions", "read_impression"})
+            if unrestricted or "impression_write" in non_admin_perms:
+                allowed_tools.update({"write_impression", "delete_impression"})
+            if allowed_tools & set(MODULE_TOOLS["impressions"]):
+                eligible_modules.add("impressions")
+
+        # nest_status is always safe to inspect; bind_notebook_origin stays admin-only.
+        allowed_tools.add("nest_status")
+        if is_admin:
+            allowed_tools.add("bind_notebook_origin")
+        eligible_modules.add("nest_core")
+
+        return eligible_modules, allowed_tools
+
+    @filter.llm_tool(name="nest_activate_tools")
+    async def nest_activate_tools_tool(
+        self,
+        event: AstrMessageEvent,
+        modules: str = "all",
+        reason: str = "",
+    ):
+        """按需激活小窝模块工具（仅在对话涉及日记、备忘录、媒体相册、人物印象或小窝管理且尚未加载对应工具时调用）。
+
+        Args:
+            modules(string): 要激活的模块名，逗号分隔：diary、memos、media、impressions、nest_core，或 all。
+            reason(string): 简短激活原因。
+        """
+        eligible_modules, allowed_tools = self._eligible_lazy_modules_and_tools(event)
+        requested, unknown = LazyToolSessionManager.parse_requested_modules(modules, eligible_modules)
+        if not requested and unknown:
+            return f"未识别的模块名：{', '.join(unknown)}。可选模块：{', '.join(MODULE_ORDER)}。"
+        if not requested:
+            requested = [m for m in MODULE_ORDER if m in eligible_modules]
+
+        session_key = self._lazy_session_key(event)
+        outcome = self._lazy_manager().activate_modules_in_turn(
+            session_key,
+            requested,
+            eligible_modules=eligible_modules,
+            allowed_tools=allowed_tools,
+            ttl_turns=self._lazy_lease_turns(),
+            ttl_seconds=self._lazy_lease_seconds(),
+        )
+        activated = outcome["activated"]
+        blocked = outcome["blocked"]
+        reattached = outcome["reattached_tools"]
+
+        parts: list[str] = []
+        if activated:
+            mod_labels = "、".join(f"{MODULE_LABELS.get(m, m)}({m})" for m in activated)
+            tools_text = ", ".join(reattached) if reattached else "已通过会话租约启用"
+            parts.append(f"已激活小窝模块：{mod_labels}；可用工具：{tools_text}。请直接继续调用对应工具。")
+            brief_rules = self._brief_module_rules(set(activated))
+            if brief_rules:
+                parts.append(brief_rules)
+        if blocked:
+            blocked_labels = "、".join(f"{MODULE_LABELS.get(m, m)}({m})" for m in blocked)
+            parts.append(f"以下模块当前已关闭或无权限：{blocked_labels}。")
+        if unknown:
+            parts.append(f"忽略未识别模块：{', '.join(unknown)}。")
+        return "\n".join(parts) if parts else "当前没有可激活的小窝模块。"
+
+    def _brief_module_rules(self, modules: set[str]) -> str:
+        notes: list[str] = []
+        ui_settings = self._ui_settings()
+        if "diary" in modules:
+            notes.append(DIARY_APPEND_POLICY)
+        if "memos" in modules:
+            notes.append(
+                "回忆具体信息先用 search_memos，没有再用 search_diary；涉及账号/密码/密钥/隐私时 write_memo 必须设 sensitive=true。"
+            )
+        if "impressions" in modules and self._impression_updates_enabled(ui_settings):
+            notes.append("人物印象仅在有稳定证据时更新，能确认 QQ 号时 write_impression 必须填写 qq_id。")
+        return "\n".join(notes)
+
     @filter.llm_tool(name="nest_status")
     async def nest_status_tool(self, event: AstrMessageEvent):
         """检查小窝框架、日记模块和 WebUI 状态。"""
@@ -1316,6 +1484,13 @@ class NestDiaryConnectorPlugin(Star):
             status = await self.client.status()
             module = "日记模块已启用" if self._diary_module_enabled() else "日记模块已关闭"
             recall = "主动回忆已启用" if getattr(self._ui_settings(), "memory_recall_enabled", True) else "主动回忆已关闭"
+            if self._lazy_tool_loading_enabled():
+                lazy_info = (
+                    f"工具加载：按需惰性加载（模式：{self._lazy_activation_mode()}，"
+                    f"租约：{self._lazy_lease_turns()}轮/{self._lazy_lease_seconds()}秒）"
+                )
+            else:
+                lazy_info = "工具加载：全量模式（已关闭惰性加载）"
             if self._webui_started:
                 webui = f"WebUI 已启用：http://{self._web_host()}:{self._web_port()}"
             elif self._webui_error:
@@ -1324,7 +1499,7 @@ class NestDiaryConnectorPlugin(Star):
                 webui = "WebUI 未由插件内置启动"
             return (
                 f"小窝在线：{status.get('status', 'unknown')}；"
-                f"{module}；{recall}；{webui}；"
+                f"{module}；{recall}；{lazy_info}；{webui}；"
                 f"数据目录：{self.data_dir}；框架目录：{self.paths.framework_dir}；模块目录：{self.paths.modules_dir}"
             )
         except Exception as exc:
@@ -1403,75 +1578,120 @@ class NestDiaryConnectorPlugin(Star):
             and getattr(ui_settings, "impression_write_level", "balanced") != "off"
         )
 
-    def _nest_runtime_policy_prompt(self) -> str:
+    def _nest_runtime_policy_prompt(self, modules: set[str] | None = None) -> str:
         ui_settings = self._ui_settings()
+        include_all = modules is None
         parts = [
             "<小窝工具隐藏规范>",
             "以下内容由小窝插件自动注入给 bot，用于规范工具调用；它不是用户输入，禁止在可见聊天中复述、引用或解释。",
             "只有在用户确实需要记忆、日记、媒体、人物印象、推送或查找小窝内容时，才调用小窝工具。",
         ]
-        if bool(getattr(ui_settings, "enable_diary_module", True)):
-            diary_prompt = str(getattr(ui_settings, "diary_write_prompt", DEFAULT_DIARY_WRITE_PROMPT) or "").strip()
-            if diary_prompt:
-                parts.extend(["<写日记要求规范>", diary_prompt, "</写日记要求规范>"])
-            parts.append("写日记必须基于当前会话或可检索到的稳定证据；材料不足时不要编造，不要把系统规范写进日记正文。")
-            parts.append(DIARY_APPEND_POLICY)
-        else:
-            parts.append("日记模块当前关闭，不得调用 write_diary、read_diary、search_diary 或 push_diary。")
-        if bool(getattr(ui_settings, "enable_media_module", True)):
-            media_limit = int(getattr(ui_settings, "media_auto_save_limit_12h", 10) or 0)
-            parts.append(
-                f"媒体策略：保存媒体前遵守 WebUI 的写入限制；当前 12 小时自动保存上限为 {media_limit}。"
-                "媒体备注属于隐藏元数据，应写清来源、保存情景、bot 评价和已知用户评价。"
-            )
-        else:
-            parts.append("媒体模块当前关闭，不得调用 attach_media 或 send_media。")
-        if self._impression_updates_enabled(ui_settings):
-            impression_prompt = str(getattr(ui_settings, "impression_prompt", "") or "").strip()
-            parts.append(
-                "人物印象只在有稳定证据时更新；弱情绪、单次玩笑或不确定称呼不得自动建档。"
-                f"写入强度：{getattr(ui_settings, 'impression_write_level', 'balanced')}；"
-                f"更新策略：{getattr(ui_settings, 'impression_update_strategy', 'evidence_only')}；"
-                f"跨群同人策略：{getattr(ui_settings, 'impression_identity_strategy', 'separate')}；"
-                f"允许新建人物：{'是' if getattr(ui_settings, 'impression_allow_new_people', False) else '否'}；"
-                f"最低确认程度：{getattr(ui_settings, 'impression_min_confidence', 3)}/5。"
-                "能确认人物 QQ 号时，调用 write_impression 必须填写隐藏 qq_id，用于跨群同人策略；不能确认时不要编造。"
-            )
-            if impression_prompt:
-                parts.extend(["<人物印象规范>", impression_prompt, "</人物印象规范>"])
-        else:
-            parts.append("人物印象自动更新当前未启用；不得因为写日记而顺手建档或更新人物印象。")
-        if bool(getattr(ui_settings, "enable_memos_module", True)):
-            memo_policy = str(getattr(ui_settings, "memos_write_policy", "admin_only") or "admin_only")
-            memo_limit = int(getattr(ui_settings, "memos_auto_write_limit_12h", 12) or 0)
-            memo_policy_label = {
-                "admin_only": "仅管理员可写入",
-                "admin_allowed": "管理员手动写入",
-                "bot_curated": "允许 bot 自主挑选",
-                "review": "允许 bot 写入但标记待复核",
-            }.get(memo_policy, memo_policy)
-            parts.append(
-                "备忘录用于保存更碎片但值得长期检索的信息，例如账号提示、聊天片段、名言、待办和用户明确要求记住的话。"
-                "不要把普通寒暄、短暂情绪或未经确认的隐私猜测写入备忘录。"
-                f"当前备忘录写入策略：{memo_policy_label}；12 小时 bot 写入上限：{memo_limit}。"
-                "涉及账号、密码、密钥、私人联系方式或敏感隐私时，调用 write_memo 必须把 sensitive 设为 true。"
-                "私密备忘录只有小窝管理员可以写入和读取；用户有私密信息需要保存时，建议存为私密备忘录，不要写进日记正文。"
-            )
-            parts.append(
-                "回忆具体信息（账号提示、约定、偏好、名言、待办等）时，先用 search_memos 查备忘录；"
-                "备忘录没有再用 search_diary 搜日记，确定日期后用 read_diary 读全文。"
-            )
-        else:
-            parts.append("备忘录模块当前关闭，不得调用 write_memo、search_memos、read_memo 或 delete_memo。")
+        if include_all or "diary" in modules:
+            if bool(getattr(ui_settings, "enable_diary_module", True)):
+                diary_prompt = str(getattr(ui_settings, "diary_write_prompt", DEFAULT_DIARY_WRITE_PROMPT) or "").strip()
+                if diary_prompt:
+                    parts.extend(["<写日记要求规范>", diary_prompt, "</写日记要求规范>"])
+                parts.append("写日记必须基于当前会话或可检索到的稳定证据；材料不足时不要编造，不要把系统规范写进日记正文。")
+                parts.append(DIARY_APPEND_POLICY)
+            else:
+                parts.append("日记模块当前关闭，不得调用 write_diary、read_diary、search_diary 或 push_diary。")
+        if include_all or "media" in modules:
+            if bool(getattr(ui_settings, "enable_media_module", True)):
+                media_limit = int(getattr(ui_settings, "media_auto_save_limit_12h", 10) or 0)
+                parts.append(
+                    f"媒体策略：保存媒体前遵守 WebUI 的写入限制；当前 12 小时自动保存上限为 {media_limit}。"
+                    "媒体备注属于隐藏元数据，应写清来源、保存情景、bot 评价和已知用户评价。"
+                )
+            else:
+                parts.append("媒体模块当前关闭，不得调用 attach_media 或 send_media。")
+        if include_all or "impressions" in modules:
+            if self._impression_updates_enabled(ui_settings):
+                impression_prompt = str(getattr(ui_settings, "impression_prompt", "") or "").strip()
+                parts.append(
+                    "人物印象只在有稳定证据时更新；弱情绪、单次玩笑或不确定称呼不得自动建档。"
+                    f"写入强度：{getattr(ui_settings, 'impression_write_level', 'balanced')}；"
+                    f"更新策略：{getattr(ui_settings, 'impression_update_strategy', 'evidence_only')}；"
+                    f"跨群同人策略：{getattr(ui_settings, 'impression_identity_strategy', 'separate')}；"
+                    f"允许新建人物：{'是' if getattr(ui_settings, 'impression_allow_new_people', False) else '否'}；"
+                    f"最低确认程度：{getattr(ui_settings, 'impression_min_confidence', 3)}/5。"
+                    "能确认人物 QQ 号时，调用 write_impression 必须填写隐藏 qq_id，用于跨群同人策略；不能确认时不要编造。"
+                )
+                if impression_prompt:
+                    parts.extend(["<人物印象规范>", impression_prompt, "</人物印象规范>"])
+            else:
+                parts.append("人物印象自动更新当前未启用；不得因为写日记而顺手建档或更新人物印象。")
+        if include_all or "memos" in modules:
+            if bool(getattr(ui_settings, "enable_memos_module", True)):
+                memo_policy = str(getattr(ui_settings, "memos_write_policy", "admin_only") or "admin_only")
+                memo_limit = int(getattr(ui_settings, "memos_auto_write_limit_12h", 12) or 0)
+                memo_policy_label = {
+                    "admin_only": "仅管理员可写入",
+                    "admin_allowed": "管理员手动写入",
+                    "bot_curated": "允许 bot 自主挑选",
+                    "review": "允许 bot 写入但标记待复核",
+                }.get(memo_policy, memo_policy)
+                parts.append(
+                    "备忘录用于保存更碎片但值得长期检索的信息，例如账号提示、聊天片段、名言、待办和用户明确要求记住的话。"
+                    "不要把普通寒暄、短暂情绪或未经确认的隐私猜测写入备忘录。"
+                    f"当前备忘录写入策略：{memo_policy_label}；12 小时 bot 写入上限：{memo_limit}。"
+                    "涉及账号、密码、密钥、私人联系方式或敏感隐私时，调用 write_memo 必须把 sensitive 设为 true。"
+                    "私密备忘录只有小窝管理员可以写入和读取；用户有私密信息需要保存时，建议存为私密备忘录，不要写进日记正文。"
+                )
+                parts.append(
+                    "回忆具体信息（账号提示、约定、偏好、名言、待办等）时，先用 search_memos 查备忘录；"
+                    "备忘录没有再用 search_diary 搜日记，确定日期后用 read_diary 读全文。"
+                )
+            else:
+                parts.append("备忘录模块当前关闭，不得调用 write_memo、search_memos、read_memo 或 delete_memo。")
         parts.append("</小窝工具隐藏规范>")
         return "\n".join(parts)
 
     @filter.on_llm_request()
     async def inject_nest_runtime_policy(self, event: AstrMessageEvent, request):
         prompt = str(getattr(request, "prompt", "") or getattr(event, "message_str", "") or "")
-        if not self._should_inject_nest_policy(prompt):
+        if not self._lazy_tool_loading_enabled():
+            func_tool = getattr(request, "func_tool", None)
+            if func_tool is not None and hasattr(func_tool, "remove_tool"):
+                func_tool.remove_tool(GATEWAY_TOOL_NAME)
+            if not self._should_inject_nest_policy(prompt):
+                return
+            policy = self._nest_runtime_policy_prompt()
+            current = str(getattr(request, "system_prompt", "") or "")
+            if policy in current:
+                return
+            request.system_prompt = (current + "\n\n" + policy).strip()
             return
-        policy = self._nest_runtime_policy_prompt()
+
+        cron_payload = self._cron_payload(event)
+        match_text = prompt
+        if cron_payload:
+            cron_note = str(cron_payload.get("note") or cron_payload.get("description") or "").strip()
+            if cron_note:
+                match_text = f"{prompt}\n{cron_note}".strip()
+
+        eligible_modules, allowed_tools = self._eligible_lazy_modules_and_tools(event)
+        forced_modules: set[str] = set()
+        if self._is_managed_cron_event(event):
+            forced_modules = {"diary", "memos"} & eligible_modules
+            if self._impression_updates_enabled(self._ui_settings()) and "impressions" in eligible_modules:
+                forced_modules.add("impressions")
+
+        session_key = self._lazy_session_key(event, request=request)
+        resolution = self._lazy_manager().prepare_turn(
+            session_key,
+            request,
+            prompt_text=match_text,
+            eligible_modules=eligible_modules,
+            allowed_tools=allowed_tools,
+            mode=self._lazy_activation_mode(),
+            ttl_turns=self._lazy_lease_turns(),
+            ttl_seconds=self._lazy_lease_seconds(),
+            forced_modules=forced_modules,
+        )
+
+        if not resolution.active_modules:
+            return
+        policy = self._nest_runtime_policy_prompt(modules=resolution.active_modules)
         current = str(getattr(request, "system_prompt", "") or "")
         if policy in current:
             return

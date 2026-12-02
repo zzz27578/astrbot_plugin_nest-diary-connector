@@ -46,5 +46,34 @@
     "type": "string",
     "hint": "请在小窝 WebUI 中独立设置模块开关、日记本、推送模板、媒体策略、人物印象和外观模块。",
     "default": "请进入小窝 WebUI 设置具体功能。"
+  },
+  "lazy_tool_loading": {
+    "description": "启用工具按需惰性加载",
+    "type": "bool",
+    "hint": "推荐开启。日常闲聊仅暴露极简激活入口，命中记忆/日记/备忘录等关键词或调用激活工具后才注入对应模块工具，大幅减少 token 消耗；关闭可一键回退全量加载模式。",
+    "default": true
+  },
+  "lazy_activation_mode": {
+    "description": "惰性加载激活方式",
+    "type": "string",
+    "options": [
+      "hybrid",
+      "keyword_only",
+      "tool_only"
+    ],
+    "hint": "hybrid（推荐）：关键词首轮直出 + 极简激活入口兜底；keyword_only：仅关键词和定时任务激活，不暴露激活入口；tool_only：仅在模型显式调用激活入口时加载。",
+    "default": "hybrid"
+  },
+  "lazy_lease_turns": {
+    "description": "工具激活后保持轮数",
+    "type": "int",
+    "hint": "同一会话激活某个模块工具后，后续多少轮对话内继续保持该模块工具可用。",
+    "default": 6
+  },
+  "lazy_lease_seconds": {
+    "description": "工具激活后保持秒数",
+    "type": "int",
+    "hint": "同一会话激活某个模块工具后，最长保持多少秒（超时自动收回）。",
+    "default": 900
   }
 }
