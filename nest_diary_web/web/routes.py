@@ -1,5 +1,6 @@
 ﻿from __future__ import annotations
 
+import asyncio
 import os
 import json
 from pathlib import Path
@@ -587,7 +588,7 @@ def create_web_router(
         if not version_service:
             return RedirectResponse("/settings?error=version-service-unavailable", status_code=303)
         try:
-            result = version_service.check_latest()
+            result = await asyncio.to_thread(version_service.check_latest)
             message = "发现新版本。" if result.update_available else "当前已经是最新版本。"
             return RedirectResponse(
                 "/settings?"
@@ -607,7 +608,7 @@ def create_web_router(
             return redirect
         if not version_service:
             return RedirectResponse("/settings?error=version-service-unavailable", status_code=303)
-        result = version_service.update()
+        result = await asyncio.to_thread(version_service.update)
         target = "version_message" if result.ok else "error"
         detail = result.message
         if result.output:

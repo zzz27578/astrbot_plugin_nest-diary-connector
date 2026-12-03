@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import mimetypes
@@ -1691,7 +1692,7 @@ async def ui_install_module(payload: ModuleInstallRequest, _session: None = Depe
     if parsed.scheme not in {"http", "https"}:
         raise HTTPException(status_code=400, detail="模块链接必须使用 http 或 https。")
     ui_settings = service_settings.load()
-    zip_payload = _download_module_zip(source_url)
+    zip_payload = await asyncio.to_thread(_download_module_zip, source_url)
     manifest, root_parts = _manifest_from_zip(zip_payload)
     module_id, target = _module_install_target(manifest, ui_settings)
     result = _extract_module_zip(zip_payload, target, root_parts, overwrite=payload.overwrite)
@@ -1987,7 +1988,7 @@ async def ui_save_security(payload: SecurityUpdateRequest, _session: None = Depe
 @app.get("/api/ui/version/check")
 async def ui_check_version(_session: None = Depends(require_web_session)):
     try:
-        result = version_service.check_latest()
+        result = await asyncio.to_thread(version_service.check_latest)
         return {
             "status": "ok",
             "current": result.current,
@@ -2002,7 +2003,7 @@ async def ui_check_version(_session: None = Depends(require_web_session)):
 
 @app.post("/api/ui/version/update")
 async def ui_update_version(_session: None = Depends(require_web_session)):
-    result = version_service.update()
+    result = await asyncio.to_thread(version_service.update)
     return {
         "status": "ok" if result.ok else "blocked",
         "ok": result.ok,
