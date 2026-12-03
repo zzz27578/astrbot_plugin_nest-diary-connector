@@ -54,7 +54,7 @@ from nest_diary_web.settings_service import SecuritySettingsStore, ServiceSettin
 
 
 PLUGIN_NAME = "astrbot_plugin_nest_diary_connector"
-PLUGIN_VERSION = "0.7.0"
+PLUGIN_VERSION = "0.7.1"
 DIARY_APPEND_POLICY = (
     "同一日记本、同一天再次写日记时默认续写，保留先前内容。写入前用 read_diary 读取该日期，"
     "只把尚未记录的新事件写入 body，mode 使用 append；不要重述已写内容。"

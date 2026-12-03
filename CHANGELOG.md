@@ -1,5 +1,11 @@
 # 更新日志
 
+## 0.7.1 - 2026-12-04
+
+### 修复
+
+- WebUI 异步路由（`ui_install_module`、`ui_check_version`、`ui_update_version` 及传统设置页版本检测/更新路由）改为使用 `asyncio.to_thread` 执行同步网络请求（`urlopen`）与 `git pull` 子进程调用，避免阻塞事件循环。
+
 ## 0.7.0 - 2026-12-02
 
 ### 工具按需惰性加载（隐藏式工具）
